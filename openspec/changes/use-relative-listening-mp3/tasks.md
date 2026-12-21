@@ -13,10 +13,10 @@
 - [x] 3.2 New tests: relative resolution, legacy `mix_file` ignored, config read has no side effects, setter normalisation, 400 for outside or bucket paths, `mix_file` removed on set
 
 ## 4. Data migration
-- [ ] 4.1 Back up every `song_context.yml` `mix_file` value to `mix_file_backup.yml` at the album root
-- [ ] 4.2 Set `listening_mp3` on the 21 placed songs (mapping agreed 2026-12-21)
-- [ ] 4.3 Remove `mix_file` from every `song_context.yml`
-- [ ] 4.4 Verify all 21 placed songs report `has_mix: true` and refresh `sides.yml` durations
+- [x] 4.1 Back up every `song_context.yml` `mix_file` value to `mix_file_backup.yml` at the album root
+- [x] 4.2 Set `listening_mp3` on the 21 placed songs (mapping agreed 2026-12-21)
+- [x] 4.3 Remove `mix_file` from every `song_context.yml`
+- [x] 4.4 Verify all 21 placed songs report `has_mix: true` and refresh `sides.yml` durations
 
 ## 5. Release
 - [x] 5.1 Bump `white-composition` 0.12.0 → 0.13.0 and `white-api` 0.7.0 → 0.8.0
