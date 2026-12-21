@@ -16,6 +16,15 @@ def _write_wav(path: Path, seconds: float, samplerate: int = 8000) -> None:
     sf.write(str(path), samples, samplerate)
 
 
+def _listening_dir(root: Path) -> Path:
+    """Listening root for a test album: a sibling of the shrink_wrapped dir."""
+    return root.parent / "Listening"
+
+
+def _mix_path(root: Path, thread_slug: str, production_slug: str) -> Path:
+    return _listening_dir(root) / f"{thread_slug}__{production_slug}.wav"
+
+
 def _make_song(
     root: Path,
     thread_slug: str,
@@ -36,10 +45,17 @@ def _make_song(
         yaml.dump(manifest, f)
 
     if mix_seconds is not None:
-        mix_path = prod_dir / "mix.wav"
+        # Point the album's listening root at the test Listening dir (unless a
+        # test already configured one) and store the mix relative to it.
+        config_path = root / "playlist_config.yml"
+        if not config_path.exists():
+            with open(config_path, "w") as f:
+                yaml.dump({"output_dir": str(_listening_dir(root))}, f)
+        mix_path = _mix_path(root, thread_slug, production_slug)
+        mix_path.parent.mkdir(parents=True, exist_ok=True)
         _write_wav(mix_path, mix_seconds)
         with open(prod_dir / "song_context.yml", "w") as f:
-            yaml.dump({"mix_file": str(mix_path)}, f)
+            yaml.dump({"listening_mp3": mix_path.name}, f)
 
     return f"{thread_slug}__{production_slug}"
 
@@ -188,7 +204,8 @@ class TestSongMixInfo:
         body = resp.json()
         assert body["has_mix"] is True
         assert body["duration_seconds"] == 42.0
-        assert body["mix_file"] is not None
+        assert body["listening_mp3"] == "thread-a__song_one.wav"
+        assert body["mix_file"] == str(_mix_path(sw_dir, "thread-a", "song_one"))
 
     def test_info_for_song_without_mix(self, sw_dir, client):
         song_id = _make_song(sw_dir, "thread-a", "song_two")
@@ -196,6 +213,7 @@ class TestSongMixInfo:
         assert resp.status_code == 200
         body = resp.json()
         assert body["has_mix"] is False
+        assert body["listening_mp3"] is None
         assert body["mix_file"] is None
         assert body["duration_seconds"] is None
 
@@ -218,7 +236,7 @@ class TestSongMixStream:
 
     def test_stream_404_when_file_missing_on_disk(self, sw_dir, client):
         song_id = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=5.0)
-        (sw_dir / "thread-a" / "production" / "song_one" / "mix.wav").unlink()
+        _mix_path(sw_dir, "thread-a", "song_one").unlink()
         resp = client.get(f"/songs/{song_id}/mix")
         assert resp.status_code == 404
 
@@ -286,7 +304,7 @@ class TestLpConsiderationAutoTransitions:
         song_id = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=200.0)
         client.post("/sides/A/assign", json={"song_id": song_id, "position": 0})
         # Simulate the mix file having been deleted/moved after assignment.
-        (sw_dir / "thread-a" / "production" / "song_one" / "mix.wav").unlink()
+        _mix_path(sw_dir, "thread-a", "song_one").unlink()
         client.delete(f"/sides/A/songs/{song_id}")
         assert _lp_consideration(client, song_id) == "not_considered"
 
@@ -396,15 +414,16 @@ class TestSongScopedMixSet:
         _make_song(sw_dir, "thread-a", "song_one", mix_seconds=1.0)
         song_b = _make_song(sw_dir, "thread-b", "song_two", mix_seconds=1.0)
 
-        resp = client.post(f"/songs/{song_b}/mix/set", json={"path": "/tmp/new_b.mp3"})
+        resp = client.post(f"/songs/{song_b}/mix/set", json={"path": "new_b.mp3"})
         assert resp.status_code == 200
+        assert resp.json()["listening_mp3"] == "new_b.mp3"
 
         prod_a = sw_dir / "thread-a" / "production" / "song_one"
         prod_b = sw_dir / "thread-b" / "production" / "song_two"
         with open(prod_b / "song_context.yml") as f:
-            assert yaml.safe_load(f)["mix_file"] == "/tmp/new_b.mp3"
+            assert yaml.safe_load(f)["listening_mp3"] == "new_b.mp3"
         with open(prod_a / "song_context.yml") as f:
-            assert yaml.safe_load(f)["mix_file"] != "/tmp/new_b.mp3"
+            assert yaml.safe_load(f)["listening_mp3"] != "new_b.mp3"
 
     def test_ignores_stale_active_song_global(self, sw_dir, client):
         song_a = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=1.0)
@@ -413,14 +432,44 @@ class TestSongScopedMixSet:
         # Activate song A globally, then write a mix for song B via URL — it
         # must land in song B's context, not the globally-active song A's.
         assert client.post("/songs/activate", json={"id": song_a}).status_code == 200
-        client.post(f"/songs/{song_b}/mix/set", json={"path": "/tmp/new_b.mp3"})
+        client.post(f"/songs/{song_b}/mix/set", json={"path": "new_b.mp3"})
 
         prod_a = sw_dir / "thread-a" / "production" / "song_one"
         prod_b = sw_dir / "thread-b" / "production" / "song_two"
         with open(prod_b / "song_context.yml") as f:
-            assert yaml.safe_load(f)["mix_file"] == "/tmp/new_b.mp3"
+            assert yaml.safe_load(f)["listening_mp3"] == "new_b.mp3"
         with open(prod_a / "song_context.yml") as f:
-            assert yaml.safe_load(f)["mix_file"] != "/tmp/new_b.mp3"
+            assert yaml.safe_load(f)["listening_mp3"] != "new_b.mp3"
+
+    def test_absolute_path_inside_root_stored_relative(self, sw_dir, client):
+        song = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=1.0)
+        target = _listening_dir(sw_dir) / "I Yield.mp3"
+        resp = client.post(f"/songs/{song}/mix/set", json={"path": str(target)})
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "listening_mp3": "I Yield.mp3",
+            "mix_file": str(target),
+        }
+
+    def test_set_drops_legacy_mix_file(self, sw_dir, client):
+        song = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=1.0)
+        ctx_path = sw_dir / "thread-a" / "production" / "song_one" / "song_context.yml"
+        ctx_path.write_text("mix_file: /old/abs/path.mp3\ntitle: Kept\n")
+        client.post(f"/songs/{song}/mix/set", json={"path": "new.mp3"})
+        with open(ctx_path) as f:
+            ctx = yaml.safe_load(f)
+        assert "mix_file" not in ctx
+        assert ctx == {"title": "Kept", "listening_mp3": "new.mp3"}
+
+    @pytest.mark.parametrize("bad", ["/tmp/elsewhere.mp3", "../up.mp3", "Review/x.mp3"])
+    def test_path_outside_root_or_in_bucket_is_400(self, sw_dir, client, bad):
+        song = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=1.0)
+        resp = client.post(f"/songs/{song}/mix/set", json={"path": bad})
+        assert resp.status_code == 400
+        prod = sw_dir / "thread-a" / "production" / "song_one"
+        with open(prod / "song_context.yml") as f:
+            assert yaml.safe_load(f)["listening_mp3"] == "thread-a__song_one.wav"
 
     def test_unknown_song_returns_404(self, client):
         resp = client.post("/songs/does-not-exist/mix/set", json={"path": "/tmp/x.mp3"})
@@ -502,7 +551,7 @@ class TestDurationReconciliation:
         song_id = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=3.0)
         self._assign(client, song_id)
 
-        _write_wav(sw_dir / "thread-a" / "production" / "song_one" / "mix.wav", 5.0)
+        _write_wav(_mix_path(sw_dir, "thread-a", "song_one"), 5.0)
         resp = client.get("/sides")
 
         side_a = resp.json()["sides"]["A"]
@@ -526,7 +575,7 @@ class TestDurationReconciliation:
         song_id = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=3.0)
         self._assign(client, song_id)
 
-        (sw_dir / "thread-a" / "production" / "song_one" / "mix.wav").unlink()
+        _mix_path(sw_dir, "thread-a", "song_one").unlink()
         resp = client.get("/sides")
 
         assert resp.json()["sides"]["A"]["songs"][0]["duration_seconds"] == 3.0
