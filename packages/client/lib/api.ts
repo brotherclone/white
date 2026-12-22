@@ -676,3 +676,43 @@ export async function removeSongFromSide(
   }
   return res.json();
 }
+
+export async function fetchTransitions(): Promise<import("./types").TransitionsResponse> {
+  const res = await fetch(`${BASE}/transitions`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to fetch transitions");
+  return res.json();
+}
+
+export async function setTransitionStatus(
+  fromSongId: string,
+  toSongId: string,
+  status: import("./types").TransitionStatus,
+): Promise<import("./types").Transition> {
+  const res = await fetch(`${BASE}/transitions/status`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from_song_id: fromSongId, to_song_id: toSongId, status }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail ?? "Transition status update failed");
+  }
+  return res.json();
+}
+
+export async function addTransitionEntry(
+  fromSongId: string,
+  toSongId: string,
+  text: string,
+): Promise<import("./types").Transition> {
+  const res = await fetch(`${BASE}/transitions/entries`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from_song_id: fromSongId, to_song_id: toSongId, text }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail ?? "Adding transition entry failed");
+  }
+  return res.json();
+}

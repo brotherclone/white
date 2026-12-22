@@ -250,6 +250,24 @@ export interface SidesResponse {
   sides: Record<SideName, SideEntry>;
 }
 
+export type TransitionStatus = "planned" | "in_progress" | "done";
+
+export interface TransitionEntry {
+  created_at: string;
+  text: string;
+}
+
+export interface Transition {
+  from_song_id: string;
+  to_song_id: string;
+  status: TransitionStatus;
+  entries: TransitionEntry[];
+}
+
+export interface TransitionsResponse {
+  transitions: Transition[];
+}
+
 export interface MaterialProduced {
   total_seconds: number;
   file_count: number;

@@ -1,13 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import {
+  CollisionDetection,
   DndContext,
   DragEndEvent,
   DragOverlay,
   DragStartEvent,
   PointerSensor,
+  pointerWithin,
+  rectIntersection,
   useDraggable,
   useDroppable,
   useSensor,
@@ -15,12 +18,24 @@ import {
 } from "@dnd-kit/core";
 import {
   assignSongToSide, fetchDiaryCounts, fetchMaterialProduced, fetchPlaylistConfig, fetchSides,
-  fetchSongs, moveSongBetweenSides, removeSongFromSide, setPlaylistConfig, syncPlaylists,
+  fetchSongs, fetchTransitions, moveSongBetweenSides, removeSongFromSide, setPlaylistConfig, syncPlaylists,
 } from "@/lib/api";
-import { MaterialProduced, SideEntry, SideName, SideSong, SidesResponse, SongEntry } from "@/lib/types";
+import {
+  MaterialProduced, SideEntry, SideName, SideSong, SidesResponse, SongEntry, Transition, TransitionStatus,
+} from "@/lib/types";
 import { NotesButton, SongNotesModal } from "@/components/SongNotes";
+import { TransitionModal } from "@/components/TransitionModal";
 
 const SIDE_NAMES: SideName[] = ["A", "B", "C", "D"];
+
+// Blocks are proportional, so a wide dragged block can overlap a neighbour more
+// than the empty time the pointer is actually over. Resolve drops by pointer
+// position (smallest containing target first: a block before its strip), and
+// only fall back to rectangle overlap when the pointer is over no target.
+const collisionDetection: CollisionDetection = (args) => {
+  const byPointer = pointerWithin(args);
+  return byPointer.length > 0 ? byPointer : rectIntersection(args);
+};
 
 const ALWAYS_EXCLUDED_LIFECYCLE_STATUSES = new Set<SongEntry["lifecycle_status"]>([
   "abandoned", "scrapped",
@@ -154,11 +169,72 @@ function AvailableSongRow({
   );
 }
 
-function SideSongRow({
+// Narrowest a song block is drawn, so short songs keep a readable, droppable target.
+const MIN_BLOCK_PX = 72;
+const TICK_SECONDS = 300;
+
+const TRANSITION_STATUS_LABEL: Record<TransitionStatus, string> = {
+  planned: "planned",
+  in_progress: "in progress",
+  done: "done",
+};
+
+function transitionKey(fromSongId: string, toSongId: string): string {
+  return `${fromSongId}\u0000${toSongId}`;
+}
+
+/** Status marker: shape and fill both differ per state, not colour alone. */
+function TransitionMarker({
+  status,
+  fromTitle,
+  toTitle,
+  onOpen,
+}: {
+  status: TransitionStatus | null;
+  fromTitle: string;
+  toTitle: string;
+  onOpen: () => void;
+}) {
+  const label = `Transition ${fromTitle} → ${toTitle}: ${status ? TRANSITION_STATUS_LABEL[status] : "no plan"}`;
+  let glyph: ReactNode;
+  if (status === "done") {
+    glyph = <span className="block w-2.5 h-2.5 rotate-45 bg-emerald-400" />;
+  } else if (status === "in_progress") {
+    glyph = (
+      <span
+        className="block w-3 h-3 rounded-full border-2 border-sky-400"
+        style={{ background: "linear-gradient(90deg, #38bdf8 50%, #09090b 50%)" }}
+      />
+    );
+  } else if (status === "planned") {
+    glyph = <span className="block w-3 h-3 rounded-full border-2 border-amber-400 bg-zinc-950" />;
+  } else {
+    glyph = <span className="block w-3 h-3 rounded-full border border-dashed border-zinc-500 bg-zinc-950" />;
+  }
+  return (
+    <button
+      type="button"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen();
+      }}
+      aria-label={label}
+      title={label}
+      className="absolute -left-[11px] top-1/2 -translate-y-1/2 z-10 w-[22px] h-[22px] flex items-center justify-center rounded-full bg-zinc-950 hover:bg-zinc-800 transition-colors"
+    >
+      {glyph}
+    </button>
+  );
+}
+
+function SideSongBlock({
   side,
   songId,
   title,
   durationSeconds,
+  widthPercent,
+  incoming,
   onRemove,
   onOpenNotes,
 }: {
@@ -166,6 +242,9 @@ function SideSongRow({
   songId: string;
   title: string;
   durationSeconds: number;
+  widthPercent: number;
+  /** Transition from the previous song on this side, if there is one. */
+  incoming: ReactNode;
   onRemove: () => void;
   onOpenNotes: (songId: string) => void;
 }) {
@@ -173,7 +252,7 @@ function SideSongRow({
     id: `side:${side}:${songId}`,
     data: { songId, title, fromSide: side } satisfies DragPayload,
   });
-  // Also a drop target so releasing directly on this row inserts before it,
+  // Also a drop target so releasing directly on this block inserts before it,
   // instead of always falling back to appending at the end of the side.
   const { setNodeRef: setDropRef, isOver } = useDroppable({ id: `side:${side}:${songId}` });
   const setRefs = (node: HTMLDivElement | null) => {
@@ -186,38 +265,45 @@ function SideSongRow({
       ref={setRefs}
       {...attributes}
       {...listeners}
-      className={`px-3 py-2 rounded border bg-blue-900/10 text-xs font-sans text-zinc-200 flex items-center justify-between gap-2 cursor-grab ${
-        isOver ? "border-blue-400" : "border-blue-800 hover:border-blue-600"
+      style={{ width: `${widthPercent}%`, minWidth: MIN_BLOCK_PX }}
+      title={`${title} (${formatDuration(durationSeconds)})`}
+      className={`relative h-full ${incoming ? "pl-4" : "pl-2"} pr-2 py-1.5 border-y border-r first:border-l bg-blue-900/20 text-xs font-sans text-zinc-200 flex flex-col justify-between cursor-grab ${
+        isOver ? "border-blue-400 bg-blue-800/30" : "border-blue-800 hover:bg-blue-900/40"
       } ${isDragging ? "opacity-40" : ""}`}
     >
-      <span className="truncate">{title}</span>
-      <span className="flex items-center gap-2 shrink-0">
-        <span className="text-zinc-500">{formatDuration(durationSeconds)}</span>
-        <NotesButton title={title} onOpen={() => onOpenNotes(songId)} />
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onRemove();
-          }}
-          aria-label={`Remove ${title} from side ${side}`}
-          className="text-zinc-600 hover:text-red-400 transition-colors"
-          title="Remove from side"
-        >
-          ×
-        </button>
+      {incoming}
+      <span className="truncate font-medium">{title}</span>
+      <span className="flex items-center justify-between gap-1 min-w-0">
+        <span className="text-zinc-400 truncate">{formatDuration(durationSeconds)}</span>
+        <span className="flex items-center gap-1 shrink-0">
+          <NotesButton title={title} onOpen={() => onOpenNotes(songId)} />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemove();
+            }}
+            aria-label={`Remove ${title} from side ${side}`}
+            className="text-zinc-500 hover:text-red-400 transition-colors px-0.5"
+            title="Remove from side"
+          >
+            ×
+          </button>
+        </span>
       </span>
     </div>
   );
 }
 
-function SideColumn({
+function SideStrip({
   side,
   limitSeconds,
   songs,
   totalSeconds,
   overLimit,
   titleFor,
+  transitionFor,
+  onOpenTransition,
   onRemove,
   onOpenNotes,
 }: {
@@ -227,39 +313,84 @@ function SideColumn({
   totalSeconds: number;
   overLimit: boolean;
   titleFor: (songId: string) => string;
+  transitionFor: (fromSongId: string, toSongId: string) => Transition | null;
+  onOpenTransition: (fromSongId: string, toSongId: string) => void;
   onRemove: (songId: string) => void;
   onOpenNotes: (songId: string) => void;
 }) {
+  // The whole track (blocks, empty time and any overrun) appends on drop.
   const { setNodeRef, isOver } = useDroppable({ id: `sidearea:${side}` });
+  const scaleSeconds = Math.max(limitSeconds, totalSeconds, 1);
+  const limitPercent = (limitSeconds / scaleSeconds) * 100;
+  const ticks: number[] = [];
+  for (let t = TICK_SECONDS; t < scaleSeconds; t += TICK_SECONDS) ticks.push(t);
+  const remaining = limitSeconds - totalSeconds;
 
   return (
-    <div
-      ref={setNodeRef}
-      className={`flex-1 min-w-[220px] rounded border p-3 flex flex-col gap-2 ${
-        isOver ? "border-blue-500 bg-blue-950/20" : "border-zinc-800"
-      }`}
-    >
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-bold text-white">Side {side}</h2>
-        <span className={`text-xs font-sans ${overLimit ? "text-red-400" : "text-zinc-500"}`}>
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-baseline gap-3">
+        <h2 className="text-sm font-bold text-white w-14">Side {side}</h2>
+        <span className={`text-xs font-sans ${overLimit ? "text-red-400" : "text-zinc-400"}`}>
           {formatDuration(totalSeconds)} / {formatDuration(limitSeconds)}
         </span>
+        <span className={`text-[11px] font-sans ${overLimit ? "text-red-400" : "text-zinc-600"}`}>
+          {overLimit ? `${formatDuration(-remaining)} over` : `${formatDuration(remaining)} left`}
+        </span>
       </div>
-      <div className="flex flex-col gap-1.5 min-h-[40px]">
-        {songs.map((s) => (
-          <SideSongRow
-            key={s.song_id}
-            side={side}
-            songId={s.song_id}
-            title={titleFor(s.song_id)}
-            durationSeconds={s.duration_seconds}
-            onRemove={() => onRemove(s.song_id)}
-            onOpenNotes={onOpenNotes}
+      <div
+        ref={setNodeRef}
+        className={`relative h-16 rounded border flex overflow-hidden ${
+          isOver ? "border-blue-500 bg-blue-950/20" : "border-zinc-800 bg-zinc-950"
+        }`}
+      >
+        {ticks.map((t) => (
+          <span
+            key={t}
+            aria-hidden="true"
+            className="absolute top-0 bottom-0 border-l border-zinc-800/70 pointer-events-none"
+            style={{ left: `${(t / scaleSeconds) * 100}%` }}
           />
         ))}
-        {songs.length === 0 && (
-          <div className="text-[11px] text-zinc-600 font-sans italic py-2">Drop a mixed song here</div>
+        {overLimit && (
+          <span
+            aria-hidden="true"
+            className="absolute top-0 bottom-0 right-0 bg-red-950/40 pointer-events-none"
+            style={{ left: `${limitPercent}%` }}
+          />
         )}
+        {songs.map((s, idx) => {
+          const prev = idx > 0 ? songs[idx - 1] : null;
+          return (
+            <SideSongBlock
+              key={s.song_id}
+              side={side}
+              songId={s.song_id}
+              title={titleFor(s.song_id)}
+              durationSeconds={s.duration_seconds}
+              widthPercent={(s.duration_seconds / scaleSeconds) * 100}
+              incoming={
+                prev ? (
+                  <TransitionMarker
+                    status={transitionFor(prev.song_id, s.song_id)?.status ?? null}
+                    fromTitle={titleFor(prev.song_id)}
+                    toTitle={titleFor(s.song_id)}
+                    onOpen={() => onOpenTransition(prev.song_id, s.song_id)}
+                  />
+                ) : null
+              }
+              onRemove={() => onRemove(s.song_id)}
+              onOpenNotes={onOpenNotes}
+            />
+          );
+        })}
+        {songs.length === 0 && (
+          <div className="self-center px-3 text-[11px] text-zinc-600 font-sans italic">Drop a mixed song here</div>
+        )}
+        <span
+          aria-hidden="true"
+          className={`absolute top-0 bottom-0 border-l-2 pointer-events-none ${overLimit ? "border-red-500" : "border-zinc-600"}`}
+          style={{ left: `calc(${limitPercent}% - 1px)` }}
+        />
       </div>
     </div>
   );
@@ -273,8 +404,9 @@ export default function SidesPage() {
   const [error, setError] = useState<string | null>(null);
   const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
   const [poolSearch, setPoolSearch] = useState("");
-  const [showUnmixed, setShowUnmixed] = useState(false);
   const [notesSongId, setNotesSongId] = useState<string | null>(null);
+  const [transitions, setTransitions] = useState<Map<string, Transition>>(new Map());
+  const [openPair, setOpenPair] = useState<{ from: string; to: string } | null>(null);
   const [playlistDirInput, setPlaylistDirInput] = useState("");
   const [material, setMaterial] = useState<MaterialProduced | null>(null);
   const [savingPlaylistDir, setSavingPlaylistDir] = useState(false);
@@ -336,7 +468,25 @@ export default function SidesPage() {
       .catch((e) => setError(e.message ?? "Failed to load"))
       .finally(() => setLoading(false));
     fetchDiaryCounts().then(setDiaryCounts).catch(() => {});
+    fetchTransitions()
+      .then((res) =>
+        setTransitions(new Map(res.transitions.map((t) => [transitionKey(t.from_song_id, t.to_song_id), t]))),
+      )
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load transitions"));
   }, []);
+
+  const transitionFor = useCallback(
+    (fromSongId: string, toSongId: string) => transitions.get(transitionKey(fromSongId, toSongId)) ?? null,
+    [transitions],
+  );
+
+  const handleTransitionSaved = (updated: Transition) => {
+    setTransitions((current) => {
+      const next = new Map(current);
+      next.set(transitionKey(updated.from_song_id, updated.to_song_id), updated);
+      return next;
+    });
+  };
 
   useEffect(() => {
     refresh();
@@ -429,13 +579,9 @@ export default function SidesPage() {
   const songsById = new Map(songs.map((s) => [s.id, s]));
   const available = songs
     .filter((s) => !assignedIds.has(s.id))
+    .filter((s) => s.lp_consideration === "candidate")
     .filter((s) => isPoolEligible(s, songsById))
-    .filter((s) => showUnmixed || s.has_mix)
     .filter((s) => !poolSearch || s.title.toLowerCase().includes(poolSearch.toLowerCase()));
-  const unmixedHiddenCount = songs.filter(
-    (s) => !assignedIds.has(s.id) && isPoolEligible(s, songsById) && !s.has_mix,
-  ).length;
-  const allAssigned = songs.length > 0 && songs.every((s) => assignedIds.has(s.id));
 
   const totalUsedSeconds = sides
     ? SIDE_NAMES.reduce((sum, s) => sum + sides.sides[s].total_seconds, 0)
@@ -500,10 +646,10 @@ export default function SidesPage() {
       {loading ? (
         <div className="p-6 text-zinc-500 text-sm font-sans">Loading…</div>
       ) : (
-        <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
+        <DndContext sensors={sensors} collisionDetection={collisionDetection} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
           <div className="flex-1 flex gap-4 p-6">
-            <div className="w-64 flex flex-col gap-2">
-              <h2 className="text-sm font-bold text-white">Available</h2>
+            <div className="w-64 shrink-0 flex flex-col gap-2">
+              <h2 className="text-sm font-bold text-white">Candidates</h2>
               <input
                 type="text"
                 value={poolSearch}
@@ -511,17 +657,6 @@ export default function SidesPage() {
                 placeholder="Search song title…"
                 className="w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-xs font-sans text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
               />
-              {unmixedHiddenCount > 0 && (
-                <label className="flex items-center gap-1.5 text-[11px] font-sans text-zinc-500 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showUnmixed}
-                    onChange={(e) => setShowUnmixed(e.target.checked)}
-                    className="accent-blue-600"
-                  />
-                  Show {unmixedHiddenCount} without a mix
-                </label>
-              )}
               <div className="flex flex-col gap-1.5">
                 {available.map((song) => (
                   <AvailableSongRow
@@ -533,26 +668,33 @@ export default function SidesPage() {
                 ))}
                 {available.length === 0 && (
                   <div className="text-[11px] text-zinc-600 font-sans italic py-2">
-                    {allAssigned ? "All songs are assigned to a side" : "No matching songs"}
+                    {poolSearch
+                      ? "No matching candidates"
+                      : "No candidates. Mark a song as a candidate from its notes on the home page."}
                   </div>
                 )}
               </div>
             </div>
 
-            {sides &&
-              SIDE_NAMES.map((side) => (
-                <SideColumn
-                  key={side}
-                  side={side}
-                  limitSeconds={sides.side_limit_seconds}
-                  songs={sides.sides[side].songs}
-                  totalSeconds={sides.sides[side].total_seconds}
-                  overLimit={sides.sides[side].over_limit}
-                  titleFor={titleFor}
-                  onRemove={(songId) => handleRemove(side, songId)}
-                  onOpenNotes={setNotesSongId}
-                />
-              ))}
+            {sides && (
+              <div className="flex-1 min-w-0 flex flex-col gap-5">
+                {SIDE_NAMES.map((side) => (
+                  <SideStrip
+                    key={side}
+                    side={side}
+                    limitSeconds={sides.side_limit_seconds}
+                    songs={sides.sides[side].songs}
+                    totalSeconds={sides.sides[side].total_seconds}
+                    overLimit={sides.sides[side].over_limit}
+                    titleFor={titleFor}
+                    transitionFor={transitionFor}
+                    onOpenTransition={(from, to) => setOpenPair({ from, to })}
+                    onRemove={(songId) => handleRemove(side, songId)}
+                    onOpenNotes={setNotesSongId}
+                  />
+                ))}
+              </div>
+            )}
           </div>
 
           <DragOverlay>
@@ -572,6 +714,18 @@ export default function SidesPage() {
             <SongNotesModal song={notesSong} onClose={() => setNotesSongId(null)} onUpdated={refresh} />
           ) : null;
         })()}
+
+      {openPair && (
+        <TransitionModal
+          fromSongId={openPair.from}
+          toSongId={openPair.to}
+          fromTitle={titleFor(openPair.from)}
+          toTitle={titleFor(openPair.to)}
+          transition={transitionFor(openPair.from, openPair.to)}
+          onSaved={handleTransitionSaved}
+          onClose={() => setOpenPair(null)}
+        />
+      )}
     </div>
   );
 }

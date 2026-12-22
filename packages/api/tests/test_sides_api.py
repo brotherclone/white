@@ -196,6 +196,48 @@ class TestRemoveFromSide:
         assert resp.status_code == 404
 
 
+class TestSideEditsLeaveTransitionsUntouched:
+    def test_assign_move_remove_do_not_rewrite_transitions(self, sw_dir, client):
+        one = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=200.0)
+        two = _make_song(sw_dir, "thread-a", "song_two", mix_seconds=150.0)
+        client.post(
+            "/transitions/entries",
+            json={"from_song_id": one, "to_song_id": two, "text": "crossfade"},
+        )
+        path = sw_dir / "transitions.yml"
+        before = path.read_bytes()
+        mtime = path.stat().st_mtime_ns
+
+        assert (
+            client.post(
+                "/sides/A/assign", json={"song_id": one, "position": 0}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/sides/A/assign", json={"song_id": two, "position": 1}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/sides/A/move", json={"song_id": two, "to_side": "A", "to_position": 0}
+            ).status_code
+            == 200
+        )
+        assert client.delete(f"/sides/A/songs/{one}").status_code == 200
+
+        assert path.read_bytes() == before
+        assert path.stat().st_mtime_ns == mtime
+
+    def test_side_edits_do_not_create_transitions_file(self, sw_dir, client):
+        one = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=200.0)
+        client.post("/sides/A/assign", json={"song_id": one, "position": 0})
+        client.delete(f"/sides/A/songs/{one}")
+        assert not (sw_dir / "transitions.yml").exists()
+
+
 class TestSongMixInfo:
     def test_info_for_song_with_mix(self, sw_dir, client):
         song_id = _make_song(sw_dir, "thread-a", "song_one", mix_seconds=42.0)
