@@ -33,7 +33,7 @@ import yaml
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from white_api.candidate_browser import (
     CandidateEntry,
@@ -53,6 +53,12 @@ from white_composition.playlist_sync import (
     read_listening_mp3,
     read_mix_path,
     to_listening_relative,
+)
+from white_composition.transitions import (
+    add_entry,
+    load_transitions,
+    save_transitions,
+    set_status,
 )
 from white_diary import ENTRIES_DIR
 
@@ -1667,6 +1673,47 @@ def create_app(
         next_status = "candidate" if song_entry["has_mix"] else "not_considered"
         _set_lp_consideration(song_id, Path(song_entry["production_path"]), next_status)
         return {"ok": True}
+
+    # -- Transitions (side-transitions) --------------------------------------
+
+    class TransitionStatusBody(BaseModel):
+        from_song_id: str
+        to_song_id: str
+        status: str
+
+    class TransitionEntryBody(BaseModel):
+        from_song_id: str
+        to_song_id: str
+        text: str
+
+    @app.get("/transitions")
+    def list_transitions():
+        album_dir = _require_shrink_wrapped_dir()
+        return load_transitions(album_dir).model_dump(mode="json")
+
+    @app.put("/transitions/status")
+    def set_transition_status(body: TransitionStatusBody):
+        album_dir = _require_shrink_wrapped_dir()
+        doc = load_transitions(album_dir)
+        try:
+            transition = set_status(
+                doc, body.from_song_id, body.to_song_id, body.status
+            )
+        except (ValueError, ValidationError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        save_transitions(album_dir, doc)
+        return transition.model_dump(mode="json")
+
+    @app.post("/transitions/entries")
+    def add_transition_entry(body: TransitionEntryBody):
+        album_dir = _require_shrink_wrapped_dir()
+        doc = load_transitions(album_dir)
+        try:
+            transition = add_entry(doc, body.from_song_id, body.to_song_id, body.text)
+        except (ValueError, ValidationError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        save_transitions(album_dir, doc)
+        return transition.model_dump(mode="json")
 
     @app.get("/songs/{song_id}/mix/info")
     def song_mix_info(song_id: str):
