@@ -47,6 +47,13 @@ from white_api.routes.collaborators import make_collaborators_router
 from white_api.routes.diary import make_diary_router
 from white_api.routes.work_orders import make_work_orders_router
 from white_composition.logic_archive import LogicArchiveOfflineError
+from white_composition.playlist_sync import (
+    LISTENING_MP3_KEY,
+    listening_root,
+    read_listening_mp3,
+    read_mix_path,
+    to_listening_relative,
+)
 from white_diary import ENTRIES_DIR
 
 VALID_PHASES = {"chords", "drums", "bass", "melody", "lyrics", "quartet"}
@@ -232,17 +239,9 @@ def _compute_stage(prod_dir: Path) -> str:
     return "generation"
 
 
-def _has_mix_file(prod_dir: Path) -> bool:
-    ctx_path = prod_dir / "song_context.yml"
-    if not ctx_path.exists():
-        return False
-    try:
-        with open(ctx_path) as f:
-            ctx = yaml.safe_load(f) or {}
-        mix = ctx.get("mix_file")
-        return bool(mix and Path(mix).exists())
-    except Exception:
-        return False
+def _has_mix_file(prod_dir: Path, root: Path) -> bool:
+    """True when the song's `listening_mp3` resolves to a file under `root`."""
+    return read_mix_path(prod_dir, root) is not None
 
 
 def _read_concept(prod_dir: Path) -> str | None:
@@ -264,6 +263,7 @@ def _read_concept(prod_dir: Path) -> str | None:
 def scan_songs(shrink_wrapped_dir: Path) -> list[dict]:
     """Walk shrink_wrapped_dir for manifest_bootstrap.yml files and return song entries."""
     songs = []
+    root = listening_root(shrink_wrapped_dir)
     for manifest_path in sorted(
         shrink_wrapped_dir.glob("*/production/*/manifest_bootstrap.yml")
     ):
@@ -296,7 +296,7 @@ def scan_songs(shrink_wrapped_dir: Path) -> list[dict]:
                 "schema_version": schema_version,
                 "stub": bool(data.get("stub", False)),
                 "initialized": (prod_dir / "song_context.yml").exists(),
-                "has_mix": _has_mix_file(prod_dir),
+                "has_mix": _has_mix_file(prod_dir, root),
                 "stage": _compute_stage(prod_dir),
                 "proposal_path": str(proposal_path) if proposal_path else None,
                 "concept": _read_concept(prod_dir),
@@ -1405,74 +1405,33 @@ def create_app(
     # Mix file
     # ------------------------------------------------------------------
 
-    @app.get("/production/mix/info")
-    def mix_info():
-        prod = _require_production_dir()
-        from white_composition.init_production import load_song_context
+    def _mix_root() -> Path:
+        """Folder `listening_mp3` paths are relative to (playlist output_dir)."""
+        return listening_root(_shrink_wrapped_dir)
+
+    def _mix_info_payload(prod: Path) -> dict:
+        """`listening_mp3` is the stored relative path; `mix_file` is it resolved
+        to an absolute path (null when unset or missing on disk)."""
         from white_composition.lp_sides import mix_duration_seconds
 
-        ctx = load_song_context(prod)
-        mix_file = ctx.get("mix_file") or None
-        has_mix = bool(mix_file and Path(mix_file).exists())
+        mix_path = read_mix_path(prod, _mix_root())
         return {
-            "has_mix": has_mix,
-            "mix_file": mix_file,
-            "duration_seconds": mix_duration_seconds(mix_file) if has_mix else None,
+            "has_mix": mix_path is not None,
+            "listening_mp3": read_listening_mp3(prod),
+            "mix_file": str(mix_path) if mix_path else None,
+            "duration_seconds": mix_duration_seconds(mix_path) if mix_path else None,
         }
 
-    class MixFileBody(BaseModel):
-        path: str
-
-    def _write_mix_file(prod: Path, path: str) -> None:
-        ctx_path = prod / "song_context.yml"
-        if not ctx_path.exists():
-            raise HTTPException(status_code=404, detail="song_context.yml not found")
-        with open(ctx_path) as f:
-            ctx = yaml.safe_load(f) or {}
-        ctx["mix_file"] = path
-        with open(ctx_path, "w") as f:
-            yaml.dump(
-                ctx,
-                f,
-                default_flow_style=False,
-                sort_keys=False,
-                allow_unicode=True,
-                width=float("inf"),
-            )
-
-    @app.post("/production/mix/set")
-    def set_mix_file(body: MixFileBody):
-        prod = _require_production_dir()
-        _write_mix_file(prod, body.path)
-        return {"ok": True, "mix_file": body.path}
-
-    @app.post("/songs/{song_id}/mix/set")
-    def set_song_mix_file(song_id: str, body: MixFileBody):
-        """Song-scoped mix write — resolves the production dir from song_id
-        directly rather than the mutable `_production_dir` global, so a
-        stale/desynced active-song pointer can't attach a mix to the wrong song.
-        """
-        _, prod_dir = _resolve_song(song_id)
-        _write_mix_file(prod_dir, body.path)
-        return {"ok": True, "mix_file": body.path}
-
-    @app.get("/production/mix")
-    def stream_mix():
-        from fastapi.responses import FileResponse
-
-        prod = _require_production_dir()
-        from white_composition.init_production import load_song_context
-
-        ctx = load_song_context(prod)
-        mix_file = ctx.get("mix_file")
-        if not mix_file:
+    def _stream_mix_file(prod: Path):
+        rel = read_listening_mp3(prod)
+        if rel is None:
             raise HTTPException(
-                status_code=404, detail="No mix_file set in song_context.yml"
+                status_code=404, detail="No listening_mp3 set in song_context.yml"
             )
-        mix_path = Path(mix_file)
-        if not mix_path.exists():
+        mix_path = read_mix_path(prod, _mix_root())
+        if mix_path is None:
             raise HTTPException(
-                status_code=404, detail=f"Mix file not found: {mix_path}"
+                status_code=404, detail=f"Mix file not found: {_mix_root() / rel}"
             )
         suffix = mix_path.suffix.lower()
         media_type = {
@@ -1483,6 +1442,58 @@ def create_app(
             ".m4a": "audio/mp4",
         }.get(suffix, "audio/mpeg")
         return FileResponse(str(mix_path), media_type=media_type)
+
+    @app.get("/production/mix/info")
+    def mix_info():
+        return _mix_info_payload(_require_production_dir())
+
+    class MixFileBody(BaseModel):
+        path: str
+
+    def _write_mix_file(prod: Path, path: str) -> str:
+        """Store `path` as `listening_mp3`, relative to the listening root, and
+        drop any legacy absolute `mix_file`. Returns the stored relative path."""
+        try:
+            rel = to_listening_relative(path, _mix_root())
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        ctx_path = prod / "song_context.yml"
+        if not ctx_path.exists():
+            raise HTTPException(status_code=404, detail="song_context.yml not found")
+        with open(ctx_path) as f:
+            ctx = yaml.safe_load(f) or {}
+        ctx[LISTENING_MP3_KEY] = rel
+        ctx.pop("mix_file", None)
+        with open(ctx_path, "w") as f:
+            yaml.dump(
+                ctx,
+                f,
+                default_flow_style=False,
+                sort_keys=False,
+                allow_unicode=True,
+                width=float("inf"),
+            )
+        return rel
+
+    @app.post("/production/mix/set")
+    def set_mix_file(body: MixFileBody):
+        prod = _require_production_dir()
+        rel = _write_mix_file(prod, body.path)
+        return {"ok": True, "listening_mp3": rel, "mix_file": str(_mix_root() / rel)}
+
+    @app.post("/songs/{song_id}/mix/set")
+    def set_song_mix_file(song_id: str, body: MixFileBody):
+        """Song-scoped mix write — resolves the production dir from song_id
+        directly rather than the mutable `_production_dir` global, so a
+        stale/desynced active-song pointer can't attach a mix to the wrong song.
+        """
+        _, prod_dir = _resolve_song(song_id)
+        rel = _write_mix_file(prod_dir, body.path)
+        return {"ok": True, "listening_mp3": rel, "mix_file": str(_mix_root() / rel)}
+
+    @app.get("/production/mix")
+    def stream_mix():
+        return _stream_mix_file(_require_production_dir())
 
     # ------------------------------------------------------------------
     # LP-side sequencing
@@ -1504,14 +1515,12 @@ def create_app(
         return entry
 
     def _song_mix_duration(song_entry: dict) -> float | None:
-        from white_composition.init_production import load_song_context
         from white_composition.lp_sides import mix_duration_seconds
 
-        ctx = load_song_context(Path(song_entry["production_path"]))
-        mix_file = ctx.get("mix_file")
-        if not mix_file:
+        mix_path = read_mix_path(song_entry["production_path"], _mix_root())
+        if mix_path is None:
             return None
-        return mix_duration_seconds(mix_file)
+        return mix_duration_seconds(mix_path)
 
     @app.get("/sides")
     def list_sides():
@@ -1661,45 +1670,13 @@ def create_app(
 
     @app.get("/songs/{song_id}/mix/info")
     def song_mix_info(song_id: str):
-        from white_composition.init_production import load_song_context
-
         song_entry = _resolve_song_for_sides(song_id)
-        ctx = load_song_context(Path(song_entry["production_path"]))
-        mix_file = ctx.get("mix_file") or None
-        has_mix = bool(mix_file and Path(mix_file).exists())
-        return {
-            "has_mix": has_mix,
-            "mix_file": mix_file,
-            "duration_seconds": _song_mix_duration(song_entry) if has_mix else None,
-        }
+        return _mix_info_payload(Path(song_entry["production_path"]))
 
     @app.get("/songs/{song_id}/mix")
     def stream_song_mix(song_id: str):
-        from fastapi.responses import FileResponse
-
-        from white_composition.init_production import load_song_context
-
         song_entry = _resolve_song_for_sides(song_id)
-        ctx = load_song_context(Path(song_entry["production_path"]))
-        mix_file = ctx.get("mix_file")
-        if not mix_file:
-            raise HTTPException(
-                status_code=404, detail="No mix_file set in song_context.yml"
-            )
-        mix_path = Path(mix_file)
-        if not mix_path.exists():
-            raise HTTPException(
-                status_code=404, detail=f"Mix file not found: {mix_path}"
-            )
-        suffix = mix_path.suffix.lower()
-        media_type = {
-            ".mp3": "audio/mpeg",
-            ".wav": "audio/wav",
-            ".aiff": "audio/aiff",
-            ".aif": "audio/aiff",
-            ".m4a": "audio/mp4",
-        }.get(suffix, "audio/mpeg")
-        return FileResponse(str(mix_path), media_type=media_type)
+        return _stream_mix_file(Path(song_entry["production_path"]))
 
     # ------------------------------------------------------------------
     # Listening-playlist sync

@@ -4,6 +4,11 @@ Review / White Album WiP folders for Apple Music import.
 Classification is derived fresh from `scan_songs()` output and `sides.yml` on every
 sync; no bucket membership is persisted. Only the output directory setting persists,
 in `playlist_config.yml` at the album root (sibling to `sides.yml`).
+
+The output directory doubles as the *listening root*: each song's mix is the file
+named by `listening_mp3` in its `song_context.yml`, a path relative to that root.
+Sync only clears audio inside its three bucket subfolders, so mixes kept loose in
+the root are never touched.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from pydantic import BaseModel
 from white_composition.lp_sides import SIDE_NAMES, SidesDocument, mix_duration_seconds
 
 PLAYLIST_CONFIG_FILENAME = "playlist_config.yml"
+LISTENING_MP3_KEY = "listening_mp3"
 DEFAULT_OUTPUT_DIR = str(
     Path.home()
     / "Documents"
@@ -34,6 +40,7 @@ DEFAULT_WIP_ALBUM_TITLE = "White Album WiP"
 REJECTS_DIRNAME = "Rejects"
 REVIEW_DIRNAME = "Review"
 WIP_DIRNAME = "White Album WiP"
+_BUCKET_DIRNAMES = {REJECTS_DIRNAME, REVIEW_DIRNAME, WIP_DIRNAME}
 
 _LIFECYCLE_REJECT_STATUSES = {"scrapped", "abandoned"}
 _AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".m4a"}
@@ -72,6 +79,25 @@ def load_playlist_config(album_dir: Path) -> PlaylistConfig:
     with open(path) as f:
         data = yaml.safe_load(f) or {}
     return PlaylistConfig(**data)
+
+
+def read_playlist_config(album_dir: Path | None) -> PlaylistConfig:
+    """Like `load_playlist_config` but never writes: defaults when the file (or
+    the album dir) is absent. For read-only callers such as song scanning."""
+    if album_dir is None:
+        return PlaylistConfig()
+    path = Path(album_dir) / PLAYLIST_CONFIG_FILENAME
+    if not path.exists():
+        return PlaylistConfig()
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    return PlaylistConfig(**data)
+
+
+def listening_root(album_dir: Path | None) -> Path:
+    """The folder `listening_mp3` paths are relative to: the configured
+    playlist `output_dir`, with `~` expanded."""
+    return Path(read_playlist_config(album_dir).output_dir).expanduser()
 
 
 def save_playlist_config(album_dir: Path, config: PlaylistConfig) -> Path:
@@ -171,17 +197,56 @@ def _read_song_context(production_path: str) -> dict:
     return ctx if isinstance(ctx, dict) else {}
 
 
-def read_mix_path(production_path: str) -> Path | None:
-    """Return the song's mix file path from song_context.yml, if set and present."""
-    mix = _read_song_context(production_path).get("mix_file")
-    if not mix:
+def read_listening_mp3(production_path: str | Path) -> str | None:
+    """The raw `listening_mp3` value from song_context.yml (relative), if set."""
+    value = _read_song_context(str(production_path)).get(LISTENING_MP3_KEY)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def read_mix_path(production_path: str | Path, root: Path) -> Path | None:
+    """Resolve the song's `listening_mp3` against `root`; None if unset or the
+    file isn't there."""
+    rel = read_listening_mp3(production_path)
+    if rel is None:
         return None
-    mix_path = Path(mix)
-    return mix_path if mix_path.exists() else None
+    mix_path = Path(root).expanduser() / rel
+    return mix_path if mix_path.is_file() else None
 
 
-def _mix_extension(song: dict) -> str:
-    mix_path = read_mix_path(song["production_path"])
+def to_listening_relative(path: str, root: Path) -> str:
+    """Normalise a user-supplied mix path to one relative to `root`.
+
+    Accepts a bare filename / relative path, or an absolute path inside `root`.
+    Raises ValueError for a path outside `root` (absolute, or climbing out with
+    `..`), and for one inside a Rejects/Review/WiP folder, whose audio sync
+    deletes on every rebuild.
+    """
+    raw = Path(path.strip()).expanduser()
+    root = Path(root).expanduser()
+    if not str(raw) or str(raw) == ".":
+        raise ValueError("Mix path is empty")
+    absolute = raw if raw.is_absolute() else root / raw
+    resolved_root = root.resolve()
+    try:
+        rel = absolute.resolve().relative_to(resolved_root)
+    except ValueError as e:
+        raise ValueError(
+            f"Mix path must be inside the listening folder {root}: {path}"
+        ) from e
+    if not str(rel) or str(rel) == ".":
+        raise ValueError("Mix path must name a file, not the listening folder")
+    if rel.parts[0] in _BUCKET_DIRNAMES:
+        raise ValueError(
+            f"Mix path is inside the '{rel.parts[0]}' playlist folder, which sync "
+            f"rebuilds from scratch: {path}"
+        )
+    return rel.as_posix()
+
+
+def _mix_extension(song: dict, root: Path) -> str:
+    mix_path = read_mix_path(song["production_path"], root)
     return mix_path.suffix if mix_path else _DEFAULT_EXTENSION
 
 
@@ -201,15 +266,21 @@ def _dedupe_filenames(entries: list[tuple[dict, str, str]]) -> dict[str, str]:
     return result
 
 
-def _plain_bucket_filenames(songs: list[dict], prefix: str = "") -> dict[str, str]:
+def _plain_bucket_filenames(
+    songs: list[dict], root: Path, prefix: str = ""
+) -> dict[str, str]:
     entries = [
-        (song, f"{prefix}{_sanitize_filename(song['title'])}", _mix_extension(song))
+        (
+            song,
+            f"{prefix}{_sanitize_filename(song['title'])}",
+            _mix_extension(song, root),
+        )
         for song in songs
     ]
     return _dedupe_filenames(entries)
 
 
-def _wip_filenames(wip_songs: list[dict]) -> dict[str, str]:
+def _wip_filenames(wip_songs: list[dict], root: Path) -> dict[str, str]:
     """Sequenced entries are already unique via their index prefix. Unsequenced
     entries all share the "99_unsequenced_" prefix, so — unlike the sequenced
     ones — they need the same collision-suffix handling as the Rejects/Review
@@ -219,7 +290,7 @@ def _wip_filenames(wip_songs: list[dict]) -> dict[str, str]:
     unsequenced_entries: list[tuple[dict, str, str]] = []
     for i, song in enumerate(wip_songs):
         stem = _sanitize_filename(song["title"])
-        ext = _mix_extension(song)
+        ext = _mix_extension(song, root)
         if song.get("_side") is not None:
             names[song["id"]] = f"{i + 1:02d}_{song['_side']}_{stem}{ext}"
         else:
@@ -287,6 +358,7 @@ def _rebuild_folder(
     folder: Path,
     target_names: dict[str, str],
     songs_by_id: dict[str, dict],
+    root: Path,
     tags: dict[str, WipTag] | None = None,
 ) -> int:
     """Empty `folder` of prior audio files, then copy in `target_names`
@@ -308,7 +380,7 @@ def _rebuild_folder(
     count = 0
     for song_id, filename in target_names.items():
         song = songs_by_id[song_id]
-        mix_path = read_mix_path(song["production_path"])
+        mix_path = read_mix_path(song["production_path"], root)
         if mix_path is None:
             continue
         dest = folder / filename
@@ -331,6 +403,8 @@ def sync_playlists(
 ) -> dict[str, int]:
     """Classify songs and rebuild the 3 playlist folders under output_dir.
 
+    Each song's mix is its `listening_mp3`, resolved relative to output_dir.
+
     White Album WiP mp3 copies are tagged with a title (song_context.yml
     `song_slug`, else its `title`), `wip_album_title`, and a track number from the sides.yml sequence; Rejects/Review copies are untouched.
 
@@ -340,21 +414,26 @@ def sync_playlists(
     base = _validate_output_dir(output_dir)
     buckets = classify_songs(songs, sides_doc)
 
-    rejects_names = _plain_bucket_filenames(buckets["rejects"], prefix="REJECT_")
-    review_names = _plain_bucket_filenames(buckets["review"])
-    wip_names = _wip_filenames(buckets["wip"])
+    rejects_names = _plain_bucket_filenames(buckets["rejects"], base, prefix="REJECT_")
+    review_names = _plain_bucket_filenames(buckets["review"], base)
+    wip_names = _wip_filenames(buckets["wip"], base)
 
     songs_by_id = {s["id"]: s for s in songs}
     for s in buckets["wip"]:
         songs_by_id.setdefault(s["id"], s)
 
     return {
-        "rejects": _rebuild_folder(base / REJECTS_DIRNAME, rejects_names, songs_by_id),
-        "review": _rebuild_folder(base / REVIEW_DIRNAME, review_names, songs_by_id),
+        "rejects": _rebuild_folder(
+            base / REJECTS_DIRNAME, rejects_names, songs_by_id, base
+        ),
+        "review": _rebuild_folder(
+            base / REVIEW_DIRNAME, review_names, songs_by_id, base
+        ),
         "wip": _rebuild_folder(
             base / WIP_DIRNAME,
             wip_names,
             songs_by_id,
+            base,
             tags=_wip_tags(buckets["wip"], wip_album_title),
         ),
     }

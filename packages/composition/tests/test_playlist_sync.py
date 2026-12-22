@@ -1,6 +1,9 @@
 """Tests for playlist_sync."""
 
+from pathlib import Path
+
 import numpy as np
+import pytest
 import soundfile as sf
 import yaml
 from mutagen.id3 import ID3, TALB, TIT2, ID3NoHeaderError
@@ -11,10 +14,14 @@ from white_composition.playlist_sync import (
     DEFAULT_WIP_ALBUM_TITLE,
     PlaylistConfig,
     classify_songs,
+    listening_root,
     load_playlist_config,
     material_produced_seconds,
+    read_mix_path,
+    read_playlist_config,
     save_playlist_config,
     sync_playlists,
+    to_listening_relative,
 )
 
 
@@ -43,9 +50,13 @@ def _make_song(
     prod_dir.mkdir(parents=True, exist_ok=True)
     ctx: dict = {}
     if has_mix:
-        mix_path = prod_dir / f"mix{mix_ext}"
+        # Mixes live loose in the listening root (the sync output dir), named
+        # by a `listening_mp3` path relative to it.
+        listening = tmp_path / "Listening"
+        listening.mkdir(exist_ok=True)
+        mix_path = listening / f"{song_id}_mix{mix_ext}"
         mix_path.write_bytes(b"fake audio bytes")
-        ctx["mix_file"] = str(mix_path)
+        ctx["listening_mp3"] = mix_path.name
     with open(prod_dir / "song_context.yml", "w") as f:
         yaml.dump(ctx, f)
     return {
@@ -264,7 +275,7 @@ class TestWipTagging:
     def test_no_context_title_falls_back_to_song_title(self, tmp_path):
         song = self._placed(tmp_path, "t", "Real Fun")
         self._set_context(tmp_path, "t", song_slug="  ")
-        src = tmp_path / "productions" / "t" / "mix.mp3"
+        src = tmp_path / "Listening" / "t_mix.mp3"
         stale = ID3()
         stale.add(TIT2(encoding=3, text="Old Session Name"))
         stale.save(str(src))
@@ -277,7 +288,7 @@ class TestWipTagging:
 
     def test_source_mix_is_unchanged(self, tmp_path):
         song = self._placed(tmp_path, "s", "Source")
-        mix = tmp_path / "productions" / "s" / "mix.mp3"
+        mix = tmp_path / "Listening" / "s_mix.mp3"
         before = mix.read_bytes()
 
         sync_playlists([song], SidesDocument.empty(), str(tmp_path / "Listening"))
@@ -288,7 +299,7 @@ class TestWipTagging:
         rejected = _make_song(tmp_path, "r", "Rej", lifecycle_status="scrapped")
         reviewed = _make_song(tmp_path, "v", "Rev")
         for sid in ("r", "v"):
-            src = tmp_path / "productions" / sid / "mix.mp3"
+            src = tmp_path / "Listening" / f"{sid}_mix.mp3"
             original = ID3()
             original.add(TALB(encoding=3, text="Session Bounce"))
             original.save(str(src))
@@ -461,3 +472,53 @@ class TestMaterialProducedSeconds:
             raise AssertionError("expected ValueError")
         except ValueError:
             pass
+
+
+class TestListeningMp3:
+    def _ctx(self, tmp_path, ctx: dict):
+        prod = tmp_path / "prod"
+        prod.mkdir(exist_ok=True)
+        with open(prod / "song_context.yml", "w") as f:
+            yaml.dump(ctx, f)
+        return prod
+
+    def test_resolves_relative_to_root(self, tmp_path):
+        root = tmp_path / "Listening"
+        root.mkdir()
+        (root / "Thirty-Two Evans.mp3").write_bytes(b"x")
+        prod = self._ctx(tmp_path, {"listening_mp3": "Thirty-Two Evans.mp3"})
+        assert read_mix_path(prod, root) == root / "Thirty-Two Evans.mp3"
+
+    def test_missing_file_is_none(self, tmp_path):
+        prod = self._ctx(tmp_path, {"listening_mp3": "Gone.mp3"})
+        assert read_mix_path(prod, tmp_path / "Listening") is None
+
+    def test_legacy_absolute_mix_file_is_ignored(self, tmp_path):
+        mix = tmp_path / "old.mp3"
+        mix.write_bytes(b"x")
+        prod = self._ctx(tmp_path, {"mix_file": str(mix)})
+        assert read_mix_path(prod, tmp_path) is None
+
+    def test_root_comes_from_config_without_writing_it(self, tmp_path):
+        assert listening_root(tmp_path) == Path(DEFAULT_OUTPUT_DIR)
+        assert not (tmp_path / "playlist_config.yml").exists()
+        save_playlist_config(tmp_path, PlaylistConfig(output_dir=str(tmp_path / "L")))
+        assert listening_root(tmp_path) == tmp_path / "L"
+        assert read_playlist_config(None).output_dir == DEFAULT_OUTPUT_DIR
+
+    def test_relative_name_kept(self, tmp_path):
+        assert to_listening_relative("I Yield.mp3", tmp_path) == "I Yield.mp3"
+
+    def test_absolute_inside_root_made_relative(self, tmp_path):
+        path = str(tmp_path / "Side D" / "I Yield.mp3")
+        assert to_listening_relative(path, tmp_path) == "Side D/I Yield.mp3"
+
+    @pytest.mark.parametrize("bad", ["/elsewhere/x.mp3", "../x.mp3", "", "  "])
+    def test_outside_root_or_empty_rejected(self, tmp_path, bad):
+        with pytest.raises(ValueError):
+            to_listening_relative(bad, tmp_path / "Listening")
+
+    @pytest.mark.parametrize("bucket", ["Rejects", "Review", "White Album WiP"])
+    def test_bucket_folders_rejected(self, tmp_path, bucket):
+        with pytest.raises(ValueError):
+            to_listening_relative(f"{bucket}/x.mp3", tmp_path)
