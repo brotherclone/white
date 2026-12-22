@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change add-logic-handoff. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Logic Project Scaffold
 `white_composition.logic_handoff` SHALL create a Logic Pro project folder on the fast
 drive when `handoff(production_dir)` is called.
@@ -18,6 +20,20 @@ a warning rather than raising an error.
 
 `LOGIC_OUTPUT_DIR` SHALL be read from the environment. If unset, the function SHALL
 raise `EnvironmentError` with a descriptive message.
+
+`resolve_song_dir(production_dir)` and `handoff()` SHALL resolve the song folder in this order:
+1. If `$LOGIC_OUTPUT_DIR/<thread_slug>/<folder>/` exists, return it.
+2. Otherwise, if `LOGIC_ARCHIVE_DIR` is set and
+   `$LOGIC_ARCHIVE_DIR/<thread_slug>/<folder>/` exists, return that archive path.
+3. Otherwise, if `archive_manifest.yml` records the song as `archived` but the archive
+   path can't be reached, raise `LogicArchiveOfflineError`. Callers in
+   `candidate_server.py` SHALL map this to HTTP 503 with a detail message naming the
+   archive volume.
+4. Otherwise, return the primary path (today's behaviour for songs that haven't been
+   handed off).
+
+`handoff()` SHALL never scaffold a new folder under `LOGIC_OUTPUT_DIR` for a song that
+resolves to, or is recorded as being in, the archive.
 
 #### Scenario: Successful scaffold
 - **WHEN** `handoff(production_dir)` is called with `LOGIC_OUTPUT_DIR` set and a
@@ -36,7 +52,20 @@ raise `EnvironmentError` with a descriptive message.
 - **THEN** `EnvironmentError` is raised with the message
   `"LOGIC_OUTPUT_DIR is not set — add it to .env"`
 
----
+#### Scenario: Archived song resolves to archive
+- **WHEN** a song's folder exists only under `LOGIC_ARCHIVE_DIR`
+- **THEN** `resolve_song_dir()` returns the archive path
+- **AND** `GET /composition` reads that archive folder's `composition.yml`
+
+#### Scenario: Re-handoff of archived song does not duplicate
+- **WHEN** `handoff()` is called for a song whose folder exists only under `LOGIC_ARCHIVE_DIR`
+- **THEN** MIDI, text and samples are synced into the archive folder
+- **AND** no folder is created under `LOGIC_OUTPUT_DIR`
+
+#### Scenario: Archive offline
+- **WHEN** the manifest records a song as `archived` and the archive volume is not mounted
+- **THEN** `resolve_song_dir()` raises `LogicArchiveOfflineError`
+- **AND** `handoff()` creates nothing under `LOGIC_OUTPUT_DIR`
 
 ### Requirement: Approved MIDI Copy
 `logic_handoff` SHALL copy each phase's approved `.mid` files into phase-specific
@@ -239,4 +268,3 @@ The returned dict has the shape `{ "destructive": bool, "files_to_delete": list[
 #### Scenario: Invalid stage name raises ValueError
 - **WHEN** either `current` or `target` is not a valid `MixStage` value
 - **THEN** `ValueError` is raised
-

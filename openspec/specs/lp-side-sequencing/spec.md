@@ -2,21 +2,25 @@
 
 ## Purpose
 TBD - created by archiving change add-lp-side-sequencing. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Mix Duration Extraction
 The system SHALL compute mix audio duration on demand using `soundfile.info()` and
-surface it through the existing mix-info endpoint.
+surface it through the existing mix-info endpoint. The mix file is the song's
+`listening_mp3`, resolved against the listening root (see listening-playlist-sync,
+Listening MP3 Path Resolution).
 
 #### Scenario: Duration available
-- **WHEN** `GET /production/mix/info` is called for a song with a valid `mix_file`
+- **WHEN** `GET /production/mix/info` is called for a song whose `listening_mp3` resolves to a file
 - **THEN** the response includes `duration_seconds` as a float
 
 #### Scenario: No mix file
-- **WHEN** `GET /production/mix/info` is called for a song with no `mix_file` set
+- **WHEN** `GET /production/mix/info` is called for a song with no `listening_mp3` set
 - **THEN** `duration_seconds` is `null` and `has_mix` is `false`
 
 #### Scenario: Unreadable mix file
-- **WHEN** the mix file path exists in `song_context.yml` but the file is missing or
+- **WHEN** `listening_mp3` is set in `song_context.yml` but the file is missing or
   unreadable by `soundfile`
 - **THEN** `duration_seconds` is `null` and no exception is raised to the caller
 
@@ -94,24 +98,28 @@ production. `song_id` SHALL be resolved the same way the existing sides
 assign/move/remove endpoints resolve it (matching against `scan_songs()` results),
 returning 404 for an unknown id.
 
-`GET /songs/{song_id}/mix/info` SHALL return `{has_mix, mix_file, duration_seconds}`
-with the same shape and semantics as the existing `GET /production/mix/info` (duration
-computed via `soundfile.info()`, `null` when there is no mix file or it can't be read).
+`GET /songs/{song_id}/mix/info` SHALL return
+`{has_mix, listening_mp3, mix_file, duration_seconds}` with the same shape and semantics
+as the existing `GET /production/mix/info`. `listening_mp3` is the stored relative path
+(`null` if unset). `mix_file` is that path resolved to an absolute path under the
+listening root (`null` when unset or missing on disk). Duration is computed via
+`soundfile.info()` and is `null` when there is no mix file or it can't be read.
 
-`GET /songs/{song_id}/mix` SHALL stream the file at that song's `mix_file` (from its
-own `song_context.yml`) with the same content-type resolution as the existing
+`GET /songs/{song_id}/mix` SHALL stream the file at that song's resolved
+`listening_mp3` (from its own `song_context.yml`) with the same content-type resolution as the existing
 `GET /production/mix` (`.mp3`→`audio/mpeg`, `.wav`→`audio/wav`, `.aiff`/`.aif`→
-`audio/aiff`), returning 404 if no `mix_file` is set or the file doesn't exist on disk.
+`audio/aiff`), returning 404 if no `listening_mp3` is set or the file doesn't exist on disk.
 
 #### Scenario: Info for a song with a mix
 - **WHEN** `GET /songs/{song_id}/mix/info` is called for a song whose
-  `song_context.yml` has a valid `mix_file`
-- **THEN** the response has `has_mix: true`, the `mix_file` path, and a numeric
-  `duration_seconds`
+  `listening_mp3` resolves to a file
+- **THEN** the response has `has_mix: true`, the relative `listening_mp3`, the resolved
+  absolute `mix_file` path, and a numeric `duration_seconds`
 
 #### Scenario: Info for a song without a mix
-- **WHEN** `GET /songs/{song_id}/mix/info` is called for a song with no `mix_file` set
-- **THEN** the response has `has_mix: false`, `mix_file: null`, `duration_seconds: null`
+- **WHEN** `GET /songs/{song_id}/mix/info` is called for a song with no `listening_mp3` set
+- **THEN** the response has `has_mix: false`, `listening_mp3: null`, `mix_file: null`,
+  `duration_seconds: null`
 
 #### Scenario: Unknown song id
 - **WHEN** either endpoint is called with a `song_id` that doesn't match any song
@@ -123,8 +131,8 @@ own `song_context.yml`) with the same content-type resolution as the existing
 - **THEN** the response body is that file's bytes with `Content-Type: audio/wav`
 
 #### Scenario: Stream 404s when no mix file exists
-- **WHEN** `GET /songs/{song_id}/mix` is called for a song with no `mix_file` set, or
-  a `mix_file` path that no longer exists on disk
+- **WHEN** `GET /songs/{song_id}/mix` is called for a song with no `listening_mp3` set,
+  or one that no longer resolves to a file on disk
 - **THEN** a 404 response is returned
 
 ### Requirement: Song Notes Panel
@@ -177,3 +185,22 @@ addable for any song.
 - **WHEN** a song is in the available-songs pool (not yet assigned to any side)
 - **THEN** its row still renders the notes button, regardless of `has_mix`
 
+### Requirement: Mix Path Assignment
+`POST /production/mix/set` and `POST /songs/{song_id}/mix/set` SHALL accept `{path}`
+as a bare filename, a path relative to the listening root, or an absolute path inside
+the listening root. They SHALL store it in `song_context.yml` as `listening_mp3`,
+relative to the root, and SHALL remove any legacy `mix_file` key. The response SHALL be
+`{ok: true, listening_mp3, mix_file}`, where `mix_file` is the resolved absolute path.
+
+#### Scenario: Absolute path inside the root is stored relative
+- **WHEN** the path is `<listening root>/I Yield.mp3`
+- **THEN** `song_context.yml` gets `listening_mp3: I Yield.mp3` and no `mix_file` key
+
+#### Scenario: Path outside the root is rejected
+- **WHEN** the path is absolute outside the listening root, or climbs out of it with `..`
+- **THEN** a 400 response is returned and `song_context.yml` is unchanged
+
+#### Scenario: Path inside a playlist bucket folder is rejected
+- **WHEN** the path is inside `Rejects/`, `Review/` or `White Album WiP/` under the root
+- **THEN** a 400 response is returned, because sync clears those folders' audio on every
+  rebuild
